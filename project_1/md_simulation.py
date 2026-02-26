@@ -167,7 +167,112 @@ def velocity_verlet_velocities(velocities: np.ndarray, forces_old: np.ndarray,
     return velocities + 0.5 * dt / mass * (forces_old + forces_new)
 
 
-def initialize_particles(n_particles: int, box_size: float, 
+def fcc_lattice(n_cells: int, density: float) -> Tuple[np.ndarray, float]:
+    """
+    Place particles on a face-centered cubic (FCC) lattice.
+
+    Each FCC unit cell contains 4 atoms. A supercell of n_cells x n_cells x n_cells
+    units gives N = 4 * n_cells^3 particles (108 for n_cells=3).
+    The box size is derived from the desired number density rho = N / L^3.
+
+    Args:
+        n_cells: Number of unit cells along each axis (use 3 for N=108)
+        density: Number density rho = N / V in reduced units
+
+    Returns:
+        Tuple of (positions, box_size)
+        - positions: Array of shape (N, 3) with particle positions
+        - box_size: Derived simulation box side length
+    """
+    # Basis vectors of the FCC unit cell (fractional coordinates)
+    fcc_basis = np.array([
+        [0.0, 0.0, 0.0],
+        [0.5, 0.5, 0.0],
+        [0.5, 0.0, 0.5],
+        [0.0, 0.5, 0.5],
+    ])
+
+    n_particles = 4 * n_cells**3
+    box_size = (n_particles / density) ** (1.0 / 3.0)
+    lattice_constant = box_size / n_cells
+
+    positions = []
+    for ix in range(n_cells):
+        for iy in range(n_cells):
+            for iz in range(n_cells):
+                corner = np.array([ix, iy, iz], dtype=float)
+                for basis in fcc_basis:
+                    positions.append((corner + basis) * lattice_constant)
+
+    return np.array(positions), box_size
+
+
+def rescale_velocities(velocities: np.ndarray, temperature: float) -> np.ndarray:
+    """
+    Rescale velocities to match a target temperature via the equipartition theorem.
+
+    In reduced units (k_B=1, m=1) the target kinetic energy is
+        E_kin^target = (N - 1) * 3/2 * T
+    and the rescaling factor is
+        lambda = sqrt( (N-1) * 3 * T / sum(v^2) )
+
+    The N-1 factor accounts for the conserved total momentum, which removes
+    one degree of freedom.
+
+    Args:
+        velocities: Array of shape (n_particles, 3)
+        temperature: Target temperature in reduced units
+
+    Returns:
+        Rescaled velocities of the same shape
+    """
+    n_particles = velocities.shape[0]
+    v_sq_sum = np.sum(velocities**2)
+    if v_sq_sum == 0.0:
+        return velocities
+    lam = np.sqrt((n_particles - 1) * 3.0 * temperature / v_sq_sum)
+    return lam * velocities
+
+
+def equilibrate(positions: np.ndarray, velocities: np.ndarray,
+                box_size: float, temperature: float,
+                n_equil_steps: int = 200, n_rescale: int = 5) -> Tuple[np.ndarray, np.ndarray]:
+    """
+    Drive the system toward thermal equilibrium via repeated MD + velocity rescaling.
+
+    The system is evolved for n_equil_steps time steps, then velocities are
+    rescaled to the target temperature. This cycle is repeated n_rescale times.
+    Typical usage before the production run.
+
+    Args:
+        positions: Initial positions, shape (n_particles, 3)
+        velocities: Initial velocities, shape (n_particles, 3)
+        box_size: Simulation box side length
+        temperature: Target temperature in reduced units
+        n_equil_steps: MD steps between each rescaling event (default: 200)
+        n_rescale: Number of rescaling cycles (default: 5)
+
+    Returns:
+        Tuple of (positions, velocities) after equilibration
+    """
+    forces, _ = forces_and_potential(positions, box_size)
+
+    for cycle in range(n_rescale):
+        for _ in range(n_equil_steps):
+            positions = velocity_verlet_positions(positions, velocities, forces, dt=0.001)
+            positions = apply_periodic_boundaries(positions, box_size)
+            forces_new, _ = forces_and_potential(positions, box_size)
+            velocities = velocity_verlet_velocities(velocities, forces, forces_new, dt=0.001)
+            forces = forces_new
+
+        velocities = rescale_velocities(velocities, temperature)
+        current_temp = np.sum(velocities**2) / (3.0 * (len(velocities) - 1))
+        print(f"  Equilibration cycle {cycle + 1}/{n_rescale}: T = {current_temp:.4f} (target {temperature})")
+
+    return positions, velocities
+
+
+def initialize_particles(n_particles: int, box_size: float,
                         temperature: float, dimensions: int = 2,
                         min_distance: float = 1.0) -> Tuple[np.ndarray, np.ndarray]:
     """
@@ -371,9 +476,40 @@ def main():
     parser = argparse.ArgumentParser(description="Molecular Dynamics Simulation")
     parser.add_argument("--collision", action="store_true",
                         help="Run 2-particle collision course scenario")
+    parser.add_argument("--density", type=float, default=None,
+                        help="Run 108-particle FCC simulation at given number density")
+    parser.add_argument("--temperature", type=float, default=1.0,
+                        help="Target temperature in reduced units (used with --density, default: 1.0)")
     args = parser.parse_args()
 
-    if args.collision:
+    if args.density is not None:
+        # FCC lattice simulation: density + temperature as sole inputs
+        n_cells = 3       # 4 * 3^3 = 108 particles
+        n_steps = 5000
+        dt = 0.001
+
+        positions, box_size = fcc_lattice(n_cells, args.density)
+        n_particles = len(positions)
+        velocities = np.random.normal(0, np.sqrt(args.temperature),
+                                      size=(n_particles, 3))
+        velocities -= np.mean(velocities, axis=0)  # zero total momentum
+
+        print(f"Starting MD simulation (FCC lattice)...")
+        print(f"Parameters: {n_particles} particles, density {args.density:.4f}, "
+              f"box size {box_size:.4f}")
+        print(f"Temperature: {args.temperature}, time steps: {n_steps}, dt = {dt}")
+        print()
+        print("Equilibrating...")
+        positions, velocities = equilibrate(positions, velocities, box_size,
+                                            args.temperature)
+        print()
+
+        trajectories, energies = run_simulation(
+            n_particles, box_size, n_steps, dt,
+            dimensions=3, track_energy=True,
+            initial_positions=positions, initial_velocities=velocities)
+
+    elif args.collision:
         # Collision course scenario
         n_particles = 2
         box_size = 10
