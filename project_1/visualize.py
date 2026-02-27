@@ -149,6 +149,65 @@ def create_animation_2d(trajectories: np.ndarray, box_size: float = 10.0,
     return anim
 
 
+def create_animation_3d(trajectories: np.ndarray, box_size: float = 10.0,
+                       interval: int = 20, skip_frames: int = 10):
+    """
+    Create an animation of the 3D simulation.
+
+    Args:
+        trajectories: Array of shape (n_steps, n_particles, 3)
+        box_size: Range limit for each axis
+        interval: Delay between frames in milliseconds
+        skip_frames: Only show every Nth frame to speed up the animation
+    """
+    n_steps, n_particles, _ = trajectories.shape
+
+    fig = plt.figure(figsize=(10, 8))
+    ax = fig.add_subplot(111, projection='3d')
+    ax.set_xlim(0, box_size)
+    ax.set_ylim(0, box_size)
+    ax.set_zlim(0, box_size)
+    ax.set_xlabel('x')
+    ax.set_ylabel('y')
+    ax.set_zlabel('z')
+    ax.grid(True, alpha=0.3)
+
+    # initialize scatter
+    colors = plt.cm.rainbow(np.linspace(0, 1, n_particles))
+    scat = ax.scatter(trajectories[0, :, 0], trajectories[0, :, 1],
+                      trajectories[0, :, 2], s=100, c=colors,
+                      edgecolors='black', linewidth=1)
+
+    time_text = ax.text2D(0.02, 0.98, '', transform=ax.transAxes,
+                         verticalalignment='top', fontsize=12,
+                         bbox=dict(boxstyle='round', facecolor='wheat', alpha=0.5))
+
+
+    def update(frame):
+        frame_idx = frame * skip_frames
+        if frame_idx >= n_steps:
+            frame_idx = n_steps - 1
+        pos = trajectories[frame_idx]
+        xs = pos[:, 0]
+        ys = pos[:, 1]
+        zs = pos[:, 2]
+        scat._offsets3d = (xs, ys, zs)
+        time_text.set_text(f'Step: {frame_idx}/{n_steps}')
+        return scat, time_text
+
+    n_frames = n_steps // skip_frames
+    anim = FuncAnimation(fig, update, frames=n_frames,
+                         interval=interval, blit=False, repeat=True)
+
+    plt.tight_layout()
+    plt.show()
+
+    print("Saving animation to 'md_simulation_3d.gif' ...")
+    anim.save('md_simulation_3d.gif', writer='pillow', fps=30)
+
+    return anim
+
+
 def main():
     """
     Main function to load and visualize trajectories.
@@ -179,6 +238,9 @@ def main():
     elif dimensions == 3:
         print("Creating 3D trajectory plot...")
         plot_trajectories_3d(trajectories, show_last_n=5000)
+        # also create an animation of the 3D motion
+        print("Creating 3D animation...")
+        create_animation_3d(trajectories, box_size=6.0, interval=10, skip_frames=5)
     else:
         print(f"Error: Cannot visualize {dimensions}D trajectories")
 

@@ -167,9 +167,7 @@ def velocity_verlet_velocities(velocities: np.ndarray, forces_old: np.ndarray,
     return velocities + 0.5 * dt / mass * (forces_old + forces_new)
 
 
-def initialize_particles(n_particles: int, box_size: float, 
-                        temperature: float, dimensions: int = 2,
-                        min_distance: float = 1.0) -> Tuple[np.ndarray, np.ndarray]:
+def initialize_particles(n_particles: int, box_size: float, temperature: float, dimensions: int = 2, min_distance: float = 1.0) -> Tuple[np.ndarray, np.ndarray]:
     """
     Initialize particle positions and velocities.
     
@@ -228,6 +226,89 @@ def initialize_particles(n_particles: int, box_size: float,
     return positions, velocities
 
 
+def initialize_fcc_lattice(n_cells_per_side: int, density: float, temperature: float, dimensions: int = 3) -> Tuple[np.ndarray, np.ndarray, float, int]:
+    """
+    Initialize an FCC lattice given number of cells per side and density.
+
+    Returns positions, velocities, box_size and n_particles.
+    """
+
+    # number of particles in an FCC lattice
+    n_particles = 4 * (n_cells_per_side ** 3)  # 4 atoms per FCC unit cell
+
+    # calculate box size from density and number of particles
+    volume = n_particles / density
+    box_size = volume ** (1.0 / 3.0)
+
+    # calculate cell size for FCC lattice
+    cell_size = box_size / n_cells_per_side
+
+    # Initialize positions array
+    positions = np.zeros((n_particles, dimensions))
+
+    # counter for particle index
+    idx = 0
+
+    for x in range(n_cells_per_side):
+        for y in range(n_cells_per_side):
+            for z in range(n_cells_per_side):
+                # base position for this cell
+                base_x = x * cell_size
+                base_y = y * cell_size
+                base_z = z * cell_size
+
+                # basic FCC positions within the cell
+                # 1. (0, 0, 0)
+                positions[idx] = [base_x, base_y, base_z]
+                idx += 1
+
+                # 2. (0.5, 0.5, 0)
+                positions[idx] = [base_x + 0.5 * cell_size, base_y + 0.5 * cell_size, base_z]
+                idx += 1
+
+                # 3. (0.5, 0, 0.5)
+                positions[idx] = [base_x + 0.5 * cell_size, base_y, base_z + 0.5 * cell_size]
+                idx += 1
+
+                # 4. (0, 0.5, 0.5)
+                positions[idx] = [base_x, base_y + 0.5 * cell_size, base_z + 0.5 * cell_size]
+                idx += 1
+
+    # Velocities from Gaussian distribution corresponding to the specified temperature
+    velocities = np.random.normal(0, np.sqrt(temperature), size=(n_particles, dimensions))
+    # Remove center of mass motion (zero total momentum)
+    velocities -= np.mean(velocities, axis=0)
+
+    return positions, velocities, box_size, n_particles
+
+
+def rescale_velocities(velocities: np.ndarray, temperature: float) -> np.ndarray:
+    """
+    Rescale velocities to match desired temperature.
+
+    The function infers the number of particles and dimensionality from the
+    `velocities` array to compute the target kinetic energy.
+    """
+    n_particles = velocities.shape[0]
+    dims = velocities.shape[1]
+
+    # calculate current kinetic energy
+    current_ke = kinetic_energy(velocities)
+
+    # kinetic energy from desired temperature (in reduced units): KE = (dims/2) * (N-1) * T
+    desired_ke = 0.5 * dims * (n_particles - 1) * temperature
+
+    # avoid division by zero
+    if current_ke == 0:
+        return velocities
+
+    # calculate scaling factor
+    scaling_factor = np.sqrt(desired_ke / current_ke)
+
+    # rescale velocities
+    return velocities * scaling_factor
+
+
 def initialize_collision_course(box_size: float, dimensions: int = 3,
                                 separation: float = 3.0, speed: float = 1.0) -> Tuple[np.ndarray, np.ndarray]:
     """
@@ -281,7 +362,7 @@ def kinetic_energy(velocities: np.ndarray, mass: float = 1.0) -> float:
     return 0.5 * mass * np.sum(velocities**2)
 
 
-def run_simulation(n_particles: int, box_size: float, n_steps: int,
+def run_simulation(density: float, n_steps: int,
                    dt: float, temperature: float = 1.0,
                    dimensions: int = 3, track_energy: bool = True,
                    initial_positions: np.ndarray = None,
@@ -313,9 +394,24 @@ def run_simulation(n_particles: int, box_size: float, n_steps: int,
         velocities = initial_velocities.copy()
     else:
         # Initialize with minimum distance of 1.5*sigma to avoid strong initial forces
-        positions, velocities = initialize_particles(n_particles, box_size, temperature,
-                                                    dimensions, min_distance=1.5)
-    
+        positions, velocities, box_size, n_particles = initialize_fcc_lattice(n_cells_per_side=3, density=density, temperature=temperature)
+
+        print("Equilibrating system with velocity rescaling...")
+        equilibrate_steps = 500
+
+        forces, _ = forces_and_potential(positions, box_size)
+
+        for step in range(equilibrate_steps):
+            positions = velocity_verlet_positions(positions, velocities, forces, dt)
+            positions = apply_periodic_boundaries(positions, box_size)
+            forces_new, _ = forces_and_potential(positions, box_size)
+            velocities = velocity_verlet_velocities(velocities, forces, forces_new, dt)
+            forces = forces_new
+
+            if step % 100 == 0:
+                velocities = rescale_velocities(velocities, temperature)
+                print(f"pre-heating step {step + 1}/{equilibrate_steps} completed")
+
     # Storage for trajectories and energies
     trajectories = np.zeros((n_steps, n_particles, dimensions))
     if track_energy:
@@ -373,46 +469,60 @@ def main():
                         help="Run 2-particle collision course scenario")
     args = parser.parse_args()
 
-    if args.collision:
-        # Collision course scenario
-        n_particles = 2
-        box_size = 10
-        n_steps = 10000
-        dt = 0.001
-        dimensions = 3
+    # if args.collision:
+    #     # Collision course scenario
+    #     n_particles = 2
+    #     box_size = 10
+    #     n_steps = 10000
+    #     dt = 0.001
+    #     dimensions = 3
 
-        positions, velocities = initialize_collision_course(box_size, dimensions)
+    #     positions, velocities = initialize_collision_course(box_size, dimensions)
 
-        print("Starting MD simulation (collision course)...")
-        print(f"Parameters: {n_particles} particles, box size {box_size}")
-        print(f"Time steps: {n_steps}, dt = {dt}")
-        print(f"Dimensions: {dimensions}D")
-        print(f"Initial separation: 3.0 sigma, speed: 1.0")
-        print()
+    #     print("Starting MD simulation (collision course)...")
+    #     print(f"Parameters: {n_particles} particles, box size {box_size}")
+    #     print(f"Time steps: {n_steps}, dt = {dt}")
+    #     print(f"Dimensions: {dimensions}D")
+    #     print(f"Initial separation: 3.0 sigma, speed: 1.0")
+    #     print()
 
-        trajectories, energies = run_simulation(
-            n_particles, box_size, n_steps, dt,
-            dimensions=dimensions, track_energy=True,
-            initial_positions=positions, initial_velocities=velocities)
-    else:
-        # Default simulation parameters
-        n_particles = 15
-        box_size = 6
-        n_steps = 5000
-        dt = 0.001
-        temperature = 1.0
-        dimensions = 3
+    #     trajectories, energies = run_simulation(
+    #         density, box_size, n_steps, dt,
+    #         dimensions=dimensions, track_energy=True,
+    #         initial_positions=positions, initial_velocities=velocities)
+    # else:
+    #     lcc scenario
+    #     n_steps = 5000
+    #     dt = 0.001
+    #     temperature = 1.0
+    #     dimensions = 3
 
-        print("Starting MD simulation...")
-        print(f"Parameters: {n_particles} particles, box size {box_size}")
-        print(f"Time steps: {n_steps}, dt = {dt}")
-        print(f"Initial temperature: {temperature}")
-        print(f"Dimensions: {dimensions}D")
-        print()
+    #     print("Starting MD simulation...")
+    #     print(f"Time steps: {n_steps}, dt = {dt}")
+    #     print(f"Initial temperature: {temperature}")
+    #     print(f"Dimensions: {dimensions}D")
+    #     print()
 
-        trajectories, energies = run_simulation(
-            n_particles, box_size, n_steps, dt,
-            temperature, dimensions, track_energy=True)
+    #     trajectories, energies = run_simulation(
+    #         density, n_steps, dt,
+    #         temperature, dimensions, track_energy=True)
+        
+# lcc scenario
+    density = 0.8
+    n_steps = 2000
+    dt = 0.001
+    temperature = 1.0
+    dimensions = 3
+
+    print("Starting MD simulation...")
+    print(f"Time steps: {n_steps}, dt = {dt}")
+    print(f"Initial temperature: {temperature}")
+    print(f"Dimensions: {dimensions}D")
+    print()
+
+    trajectories, energies = run_simulation(
+        density, n_steps, dt,
+        temperature, dimensions, track_energy=True)
 
     # Save trajectories and energies
     np.save('trajectories.npy', trajectories)
