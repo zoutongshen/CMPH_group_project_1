@@ -52,61 +52,56 @@ def lennard_jones_force_magnitude(distance: float, epsilon: float = 1.0, sigma: 
 
 
 def forces_and_potential(positions: np.ndarray, box_size: float,
-                         epsilon: float = 1.0, sigma: float = 1.0) -> Tuple[np.ndarray, float]:
+                         epsilon: float = 1.0, sigma: float = 1.0) -> Tuple[np.ndarray, float, float]:
     """
-    Compute forces on all particles and total potential energy from Lennard-Jones interactions.
+    Compute forces, total potential energy, and virial sum from Lennard-Jones interactions.
 
-    Both quantities are computed in a single pair-loop over particles, which is
-    standard MD practice since force and potential share the same distance calculation.
-
+    All three quantities are computed in a single pair-loop over particles.
     Uses the minimum image convention for periodic boundary conditions.
-    Forces are derived from the Lennard-Jones potential: F = -dU/dr
-    
+
+    The virial sum W = (1/2) * sum_i sum_{j>i} r_ij * dU/dr_ij enters the pressure via:
+        mP / (k_B T rho) = 1 - W / (3 N k_B T)
+
     Args:
         positions: Array of shape (n_particles, dimensions) with particle positions
         box_size: Size of the periodic simulation box
         epsilon: LJ energy parameter (default: 1.0 in reduced units)
         sigma: LJ length parameter (default: 1.0 in reduced units)
-    
+
     Returns:
-        Tuple of (forces, total_potential_energy)
+        Tuple of (forces, total_potential_energy, virial_sum)
         - forces: Array of shape (n_particles, dimensions)
         - total_potential_energy: Float, sum of all pairwise potentials
+        - virial_sum: Float, (1/2) * sum_ij r_ij * dU/dr_ij
     """
     n_particles = positions.shape[0]
     forces = np.zeros_like(positions)
     total_potential = 0.0
-    
+    virial_sum = 0.0
+
     for i in range(n_particles):
         for j in range(i + 1, n_particles):
-            # Calculate distance vector with minimum image convention
             delta = positions[i] - positions[j]
-            
-            # Apply minimum image convention using modulo trick
             delta = (delta + box_size / 2) % box_size - box_size / 2
-            
-            # Calculate distance
             distance = np.linalg.norm(delta)
 
-            # Skip if particles are too close (avoid division by zero)
             if distance < 0.01 * sigma:
                 continue
 
-            # Calculate potential energy for this pair
-            potential = lennard_jones_potential(distance, epsilon, sigma)
-            total_potential += potential
-
-            # Calculate force magnitude from the potential derivative
+            total_potential += lennard_jones_potential(distance, epsilon, sigma)
             force_mag = lennard_jones_force_magnitude(distance, epsilon, sigma)
 
-            # Force vector (pointing from j to i)
+            # r * dU/dr = -force_mag * distance  (F = -dU/dr, so dU/dr = -force_mag)
+            virial_sum += -force_mag * distance
+
             force_vector = force_mag * delta / distance
-            
-            # Newton's third law: equal and opposite forces
             forces[i] += force_vector
             forces[j] -= force_vector
-    
-    return forces, total_potential
+
+    # The (1/2) factor from the pressure formula convention
+    virial_sum *= 0.5
+
+    return forces, total_potential, virial_sum
 
 
 def apply_periodic_boundaries(positions: np.ndarray, box_size: float) -> np.ndarray:
@@ -230,8 +225,8 @@ def rescale_velocities(velocities: np.ndarray, temperature: float) -> np.ndarray
     v_sq_sum = np.sum(velocities**2)
     if v_sq_sum == 0.0:
         return velocities
-    lam = np.sqrt((n_particles - 1) * 3.0 * temperature / v_sq_sum)
-    return lam * velocities
+    rescale_factor = np.sqrt((n_particles - 1) * 3.0 * temperature / v_sq_sum)
+    return rescale_factor * velocities
 
 
 def equilibrate(positions: np.ndarray, velocities: np.ndarray,
@@ -255,13 +250,13 @@ def equilibrate(positions: np.ndarray, velocities: np.ndarray,
     Returns:
         Tuple of (positions, velocities) after equilibration
     """
-    forces, _ = forces_and_potential(positions, box_size)
+    forces, _, _ = forces_and_potential(positions, box_size)
 
     for cycle in range(n_rescale):
         for _ in range(n_equil_steps):
             positions = velocity_verlet_positions(positions, velocities, forces, dt=0.001)
             positions = apply_periodic_boundaries(positions, box_size)
-            forces_new, _ = forces_and_potential(positions, box_size)
+            forces_new, _, _ = forces_and_potential(positions, box_size)
             velocities = velocity_verlet_velocities(velocities, forces, forces_new, dt=0.001)
             forces = forces_new
 
@@ -293,41 +288,29 @@ def initialize_particles(n_particles: int, box_size: float,
     Returns:
         Tuple of (positions, velocities)
     """
-    # Initialize positions with minimum distance constraint
     positions = np.zeros((n_particles, dimensions))
-    
+
     for i in range(n_particles):
         max_attempts = 1000
         for attempt in range(max_attempts):
-            # Try a random position
             new_pos = np.random.uniform(0, box_size, size=dimensions)
-            
-            # Check distance to all existing particles
             too_close = False
             for j in range(i):
                 delta = new_pos - positions[j]
-                # Apply minimum image convention using modulo trick
                 delta = (delta + box_size / 2) % box_size - box_size / 2
-                distance = np.linalg.norm(delta)
-
-                if distance < min_distance:
+                if np.linalg.norm(delta) < min_distance:
                     too_close = True
                     break
-            
             if not too_close:
                 positions[i] = new_pos
                 break
         else:
-            # If we couldn't find a position after max_attempts, relax constraint
+            # Placement failed: dense packing may require a larger box or fewer particles
             print(f"Warning: Could not place particle {i} with min_distance={min_distance}")
             print(f"         Using last attempted position. Consider larger box or fewer particles.")
             positions[i] = new_pos
-    
-    # Velocities from Maxwell-Boltzmann distribution
-    # In reduced units, k_B = 1, m = 1, so v_rms = sqrt(T)
+
     velocities = np.random.normal(0, np.sqrt(temperature), size=(n_particles, dimensions))
-    
-    # Remove center of mass motion (zero total momentum)
     velocities -= np.mean(velocities, axis=0)
     
     return positions, velocities
@@ -386,9 +369,78 @@ def kinetic_energy(velocities: np.ndarray, mass: float = 1.0) -> float:
     return 0.5 * mass * np.sum(velocities**2)
 
 
+def pair_correlation(positions: np.ndarray, box_size: float,
+                     n_bins: int = 100, r_max: float = None) -> Tuple[np.ndarray, np.ndarray]:
+    """
+    Compute the pair correlation function g(r) for a single configuration.
+
+    Makes a histogram of all pairwise distances, then normalises by the
+    expected count in each shell for a homogeneous (ideal-gas) system:
+        g(r) = (2V / N(N-1)) * <n(r)> / (4 pi r^2 dr)
+
+    Args:
+        positions: Array of shape (n_particles, 3) with particle positions
+        box_size: Simulation box side length
+        n_bins: Number of histogram bins (default: 100)
+        r_max: Maximum distance to consider; defaults to box_size / 2
+
+    Returns:
+        Tuple of (r_centres, g_r)
+        - r_centres: Mid-points of each distance bin
+        - g_r: Pair correlation function values
+    """
+    if r_max is None:
+        r_max = box_size / 2.0
+
+    n_particles = positions.shape[0]
+    volume = box_size**3
+    dr = r_max / n_bins
+    counts = np.zeros(n_bins)
+
+    for i in range(n_particles):
+        for j in range(i + 1, n_particles):
+            delta = positions[i] - positions[j]
+            delta = (delta + box_size / 2) % box_size - box_size / 2
+            distance = np.linalg.norm(delta)
+            if distance < r_max:
+                bin_idx = int(distance / dr)
+                if bin_idx < n_bins:
+                    counts[bin_idx] += 1
+
+    r_centres = (np.arange(n_bins) + 0.5) * dr
+    shell_volumes = 4 * np.pi * r_centres**2 * dr
+    # Normalisation factor: 2V / (N*(N-1))
+    norm = 2 * volume / (n_particles * (n_particles - 1))
+    g_r = norm * counts / shell_volumes
+
+    return r_centres, g_r
+
+
+def pressure(virial_sum: float, n_particles: int,
+             temperature: float, density: float) -> float:
+    """
+    Compute pressure from the virial theorem (reduced units, k_B = m = 1).
+
+        mP / (k_B T rho) = 1 - W / (3 N k_B T)
+    =>  P = rho * T * (1 - virial_sum / (3 * N * T))
+
+    Args:
+        virial_sum: (1/2) * sum_ij r_ij * dU/dr_ij from forces_and_potential
+        n_particles: Number of particles N
+        temperature: System temperature (reduced units)
+        density: Number density rho = N / V
+
+    Returns:
+        Pressure in reduced units
+    """
+    return density * temperature * (1.0 - virial_sum / (3.0 * n_particles * temperature))
+
+
 def run_simulation(n_particles: int, box_size: float, n_steps: int,
                    dt: float, temperature: float = 1.0,
                    dimensions: int = 3, track_energy: bool = True,
+                   collect_observables: bool = False,
+                   obs_interval: int = 10,
                    initial_positions: np.ndarray = None,
                    initial_velocities: np.ndarray = None) -> Tuple[np.ndarray, np.ndarray]:
     """
@@ -402,76 +454,119 @@ def run_simulation(n_particles: int, box_size: float, n_steps: int,
         temperature: Initial temperature (used only when generating random initial conditions)
         dimensions: Number of spatial dimensions (2 or 3)
         track_energy: Whether to track and return energy values
+        collect_observables: Whether to accumulate g(r) and virial for pressure
+        obs_interval: Collect observables every this many steps (default: 10)
         initial_positions: Optional pre-set positions of shape (n_particles, dimensions).
                           If None, positions are randomly initialized.
         initial_velocities: Optional pre-set velocities of shape (n_particles, dimensions).
                            If None, velocities are drawn from Maxwell-Boltzmann distribution.
 
     Returns:
-        Tuple of (trajectories, energies)
+        Tuple of (trajectories, energies, observables)
         - trajectories: Array of shape (n_steps, n_particles, dimensions)
-        - energies: Array of shape (n_steps, 3) with [KE, PE, Total] for each step,
-                    or None if track_energy is False
+        - energies: Array of shape (n_steps, 3) with [KE, PE, Total], or None
+        - observables: dict with keys 'r', 'g_r', 'virial_values' if collect_observables,
+                       else None
     """
     if initial_positions is not None and initial_velocities is not None:
         positions = initial_positions.copy()
         velocities = initial_velocities.copy()
     else:
-        # Initialize with minimum distance of 1.5*sigma to avoid strong initial forces
         positions, velocities = initialize_particles(n_particles, box_size, temperature,
-                                                    dimensions, min_distance=1.5)
-    
-    # Storage for trajectories and energies
-    trajectories = np.zeros((n_steps, n_particles, dimensions))
-    if track_energy:
-        energies = np.zeros((n_steps, 3))  # [kinetic, potential, total]
-    
-    # Compute initial forces for the Velocity-Verlet algorithm
-    forces, potential_energy = forces_and_potential(positions, box_size)
+                                                     dimensions, min_distance=1.5)
 
-    # Main simulation loop (Velocity-Verlet integration)
+    trajectories = np.zeros((n_steps, n_particles, dimensions))
+    energies = np.zeros((n_steps, 3)) if track_energy else None
+
+    # Accumulators for observables
+    g_r_sum = None
+    r_centres = None
+    virial_values = []
+
+    forces, potential_energy, virial = forces_and_potential(positions, box_size)
+
     for step in range(n_steps):
-        # Store current positions
         trajectories[step] = positions
 
-        # Track energies if requested
         if track_energy:
             ke = kinetic_energy(velocities)
             energies[step] = [ke, potential_energy, ke + potential_energy]
 
-        # Step 1: Update positions
         positions = velocity_verlet_positions(positions, velocities, forces, dt)
-
-        # Apply periodic boundary conditions
         positions = apply_periodic_boundaries(positions, box_size)
-
-        # Step 2: Compute new forces at the updated positions
-        forces_new, potential_energy = forces_and_potential(positions, box_size)
-
-        # Step 3: Update velocities using old and new forces
+        forces_new, potential_energy, virial = forces_and_potential(positions, box_size)
         velocities = velocity_verlet_velocities(velocities, forces, forces_new, dt)
-
-        # Store new forces for next step
         forces = forces_new
 
-        # Print progress every 100 steps
+        if collect_observables and (step % obs_interval == 0):
+            r_centres, g_r = pair_correlation(positions, box_size)
+            if g_r_sum is None:
+                g_r_sum = g_r
+            else:
+                g_r_sum += g_r
+            virial_values.append(virial)
+
         if (step + 1) % 100 == 0:
             if track_energy:
-                print(f"Step {step + 1}/{n_steps}: KE={energies[step, 0]:.3f}, PE={energies[step, 1]:.3f}, Total={energies[step, 2]:.3f}")
+                print(f"Step {step + 1}/{n_steps}: KE={energies[step, 0]:.3f}, "
+                      f"PE={energies[step, 1]:.3f}, Total={energies[step, 2]:.3f}")
             else:
                 print(f"Step {step + 1}/{n_steps} completed")
-    
-    if track_energy:
-        return trajectories, energies
-    return trajectories, None
+
+    observables = None
+    if collect_observables and g_r_sum is not None:
+        n_samples = len(virial_values)
+        observables = {
+            'r': r_centres,
+            'g_r': g_r_sum / n_samples,
+            'virial_values': np.array(virial_values),
+        }
+
+    return trajectories, energies, observables
+
+
+def run_phase(density: float, temperature: float, n_cells: int = 3,
+              n_steps: int = 5000, dt: float = 0.001) -> Tuple[float, float, np.ndarray, np.ndarray]:
+    """
+    Run a single FCC-lattice simulation for a given density and temperature.
+
+    Equilibrates first, then collects g(r) and virial pressure during production.
+
+    Args:
+        density: Number density in reduced units
+        temperature: Temperature in reduced units
+        n_cells: FCC supercell size (default 3 → 108 particles)
+        n_steps: Production steps (default: 5000)
+        dt: Time step (default: 0.001)
+
+    Returns:
+        Tuple of (mean_pressure, std_pressure, r_centres, g_r)
+    """
+    positions, box_size = fcc_lattice(n_cells, density)
+    n_particles = len(positions)
+    velocities = np.random.normal(0, np.sqrt(temperature), size=(n_particles, 3))
+    velocities -= np.mean(velocities, axis=0)
+
+    positions, velocities = equilibrate(positions, velocities, box_size, temperature)
+
+    _, _, observables = run_simulation(
+        n_particles, box_size, n_steps, dt,
+        dimensions=3, track_energy=False,
+        collect_observables=True, obs_interval=10,
+        initial_positions=positions, initial_velocities=velocities)
+
+    virial_values = observables['virial_values']
+    pressures = np.array([pressure(v, n_particles, temperature, density) for v in virial_values])
+    return pressures.mean(), pressures.std(), observables['r'], observables['g_r']
 
 
 def main():
     """
     Main function to run the simulation.
 
-    Use --collision flag for a 2-particle collision course scenario.
-    Otherwise runs a default 3D simulation with 4 particles.
+    Use --collision for a 2-particle collision scenario.
+    Use --density / --temperature for a single FCC run.
+    Use --phase {gas,liquid,solid,all} for the lecture-5 final milestone.
     """
     parser = argparse.ArgumentParser(description="Molecular Dynamics Simulation")
     parser.add_argument("--collision", action="store_true",
@@ -480,19 +575,63 @@ def main():
                         help="Run 108-particle FCC simulation at given number density")
     parser.add_argument("--temperature", type=float, default=1.0,
                         help="Target temperature in reduced units (used with --density, default: 1.0)")
+    parser.add_argument("--phase", choices=["gas", "liquid", "solid", "all"], default=None,
+                        help="Run phase study (gas/liquid/solid or all three)")
+    parser.add_argument("--n-runs", type=int, default=10,
+                        help="Number of independent runs for error estimation (default: 10)")
     args = parser.parse_args()
 
+    # ------------------------------------------------------------------
+    # Phase study (Lecture 5 final milestone)
+    # ------------------------------------------------------------------
+    if args.phase is not None:
+        phase_params = {
+            "gas":    {"density": 0.3, "temperature": 3.0},
+            "liquid": {"density": 0.8, "temperature": 1.0},
+            "solid":  {"density": 1.2, "temperature": 0.5},
+        }
+        phases = list(phase_params.keys()) if args.phase == "all" else [args.phase]
+
+        for phase in phases:
+            rho = phase_params[phase]["density"]
+            temp = phase_params[phase]["temperature"]
+            print(f"\n=== Phase: {phase.upper()}  rho={rho}  T={temp} ===")
+
+            all_pressures = []
+            g_r_sum = None
+            r_centres = None
+
+            for run in range(args.n_runs):
+                print(f"  Run {run + 1}/{args.n_runs}")
+                p_mean, _, r, g_r = run_phase(rho, temp)
+                all_pressures.append(p_mean)
+                g_r_sum = g_r if g_r_sum is None else g_r_sum + g_r
+                r_centres = r
+
+            all_pressures = np.array(all_pressures)
+            g_r_avg = g_r_sum / args.n_runs
+
+            print(f"\n  Pressure: {all_pressures.mean():.4f} ± "
+                  f"{all_pressures.std() / np.sqrt(args.n_runs):.4f} (std of mean)")
+
+            np.save(f'data/g_r_{phase}.npy', np.column_stack([r_centres, g_r_avg]))
+            np.save(f'data/pressure_{phase}.npy', all_pressures)
+            print(f"  Saved data/g_r_{phase}.npy and data/pressure_{phase}.npy")
+
+        return
+
+    # ------------------------------------------------------------------
+    # Single FCC run
+    # ------------------------------------------------------------------
     if args.density is not None:
-        # FCC lattice simulation: density + temperature as sole inputs
-        n_cells = 3       # 4 * 3^3 = 108 particles
+        n_cells = 3
         n_steps = 5000
         dt = 0.001
 
         positions, box_size = fcc_lattice(n_cells, args.density)
         n_particles = len(positions)
-        velocities = np.random.normal(0, np.sqrt(args.temperature),
-                                      size=(n_particles, 3))
-        velocities -= np.mean(velocities, axis=0)  # zero total momentum
+        velocities = np.random.normal(0, np.sqrt(args.temperature), size=(n_particles, 3))
+        velocities -= np.mean(velocities, axis=0)
 
         print(f"Starting MD simulation (FCC lattice)...")
         print(f"Parameters: {n_particles} particles, density {args.density:.4f}, "
@@ -500,17 +639,18 @@ def main():
         print(f"Temperature: {args.temperature}, time steps: {n_steps}, dt = {dt}")
         print()
         print("Equilibrating...")
-        positions, velocities = equilibrate(positions, velocities, box_size,
-                                            args.temperature)
+        positions, velocities = equilibrate(positions, velocities, box_size, args.temperature)
         print()
 
-        trajectories, energies = run_simulation(
+        trajectories, energies, _ = run_simulation(
             n_particles, box_size, n_steps, dt,
             dimensions=3, track_energy=True,
             initial_positions=positions, initial_velocities=velocities)
 
+    # ------------------------------------------------------------------
+    # Collision course
+    # ------------------------------------------------------------------
     elif args.collision:
-        # Collision course scenario
         n_particles = 2
         box_size = 10
         n_steps = 10000
@@ -522,16 +662,17 @@ def main():
         print("Starting MD simulation (collision course)...")
         print(f"Parameters: {n_particles} particles, box size {box_size}")
         print(f"Time steps: {n_steps}, dt = {dt}")
-        print(f"Dimensions: {dimensions}D")
-        print(f"Initial separation: 3.0 sigma, speed: 1.0")
         print()
 
-        trajectories, energies = run_simulation(
+        trajectories, energies, _ = run_simulation(
             n_particles, box_size, n_steps, dt,
             dimensions=dimensions, track_energy=True,
             initial_positions=positions, initial_velocities=velocities)
+
+    # ------------------------------------------------------------------
+    # Default small simulation
+    # ------------------------------------------------------------------
     else:
-        # Default simulation parameters
         n_particles = 15
         box_size = 6
         n_steps = 5000
@@ -542,25 +683,23 @@ def main():
         print("Starting MD simulation...")
         print(f"Parameters: {n_particles} particles, box size {box_size}")
         print(f"Time steps: {n_steps}, dt = {dt}")
-        print(f"Initial temperature: {temperature}")
-        print(f"Dimensions: {dimensions}D")
         print()
 
-        trajectories, energies = run_simulation(
+        trajectories, energies, _ = run_simulation(
             n_particles, box_size, n_steps, dt,
             temperature, dimensions, track_energy=True)
 
-    # Save trajectories and energies
-    np.save('trajectories.npy', trajectories)
+    np.save('data/trajectories.npy', trajectories)
     if energies is not None:
-        np.save('energies.npy', energies)
+        np.save('data/energies.npy', energies)
 
     print()
-    print(f"Simulation complete!")
-    print(f"Trajectories saved to 'trajectories.npy' with shape: {trajectories.shape}")
+    print("Simulation complete!")
+    print(f"Trajectories saved to 'data/trajectories.npy' with shape: {trajectories.shape}")
     if energies is not None:
-        print(f"Energies saved to 'energies.npy' with shape: {energies.shape}")
-        print(f"Final energy - KE: {energies[-1, 0]:.3f}, PE: {energies[-1, 1]:.3f}, Total: {energies[-1, 2]:.3f}")
+        print(f"Energies saved to 'data/energies.npy' with shape: {energies.shape}")
+        print(f"Final energy - KE: {energies[-1, 0]:.3f}, PE: {energies[-1, 1]:.3f}, "
+              f"Total: {energies[-1, 2]:.3f}")
     print("Run 'python visualize.py' to visualize the results.")
     print("Run 'python plot_energies.py' to plot energy evolution.")
 

@@ -18,7 +18,7 @@ from md_simulation import (run_simulation, initialize_particles,
                            initialize_collision_course)
 
 
-def plot_energies_from_file(energies_file: str = "energies.npy", dt: float = 0.001):
+def plot_energies_from_file(energies_file: str = "data/energies.npy", dt: float = 0.001):
     """
     Load saved energies and plot KE, PE, and total energy vs time.
 
@@ -46,8 +46,8 @@ def plot_energies_from_file(energies_file: str = "energies.npy", dt: float = 0.0
     ax_bot.grid(True, alpha=0.3)
 
     plt.tight_layout()
-    plt.savefig("energy_evolution.png", dpi=150)
-    print("Saved plot to 'energy_evolution.png'")
+    plt.savefig("figures/energy_evolution.png", dpi=150)
+    print("Saved plot to 'figures/energy_evolution.png'")
     plt.show()
 
 
@@ -74,7 +74,7 @@ def compare_timesteps():
 
     for idx, dt in enumerate(dt_values):
         print(f"Running dt = {dt} ...")
-        _, energies = run_simulation(
+        _, energies, _ = run_simulation(
             n_particles, box_size, n_steps, dt,
             dimensions=dimensions, track_energy=True,
             initial_positions=positions, initial_velocities=velocities)
@@ -92,8 +92,8 @@ def compare_timesteps():
     axes[-1].set_xlabel("Time (reduced units)")
     fig.suptitle("Time-Step Comparison (Euler Integration)", fontsize=14, y=1.01)
     plt.tight_layout()
-    plt.savefig("energy_dt_comparison.png", dpi=150)
-    print("Saved plot to 'energy_dt_comparison.png'")
+    plt.savefig("figures/energy_dt_comparison.png", dpi=150)
+    print("Saved plot to 'figures/energy_dt_comparison.png'")
     plt.show()
 
 
@@ -109,7 +109,7 @@ def plot_collision():
     positions, velocities = initialize_collision_course(box_size, dimensions)
 
     print("Running collision course simulation ...")
-    _, energies = run_simulation(
+    _, energies, _ = run_simulation(
         2, box_size, n_steps, dt,
         dimensions=dimensions, track_energy=True,
         initial_positions=positions, initial_velocities=velocities)
@@ -133,8 +133,8 @@ def plot_collision():
     ax_bot.grid(True, alpha=0.3)
 
     plt.tight_layout()
-    plt.savefig("energy_collision.png", dpi=150)
-    print("Saved plot to 'energy_collision.png'")
+    plt.savefig("figures/energy_collision.png", dpi=150)
+    print("Saved plot to 'figures/energy_collision.png'")
     plt.show()
 
 
