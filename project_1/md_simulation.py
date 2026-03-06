@@ -201,8 +201,61 @@ def _forces_and_potential_cell_list(positions, box_size, r_cutoff,
 LJ_CUTOFF = 2.5
 
 
-def forces_and_potential(positions: np.ndarray, box_size: float,
-                         epsilon: float = 1.0, sigma: float = 1.0) -> Tuple[np.ndarray, float, float]:
+def forces_and_potential_bruteforce(positions: np.ndarray, box_size: float,
+                                    epsilon: float = 1.0, sigma: float = 1.0) -> Tuple[np.ndarray, float, float]:
+    """
+    Compute forces, total potential energy, and virial sum from Lennard-Jones interactions.
+
+    Brute-force O(N^2) pair loop over all particles (no cutoff).
+    Uses the minimum image convention for periodic boundary conditions.
+
+    The virial sum W = (1/2) * sum_i sum_{j>i} r_ij * dU/dr_ij enters the pressure via:
+        mP / (k_B T rho) = 1 - W / (3 N k_B T)
+
+    Args:
+        positions: Array of shape (n_particles, dimensions) with particle positions
+        box_size: Size of the periodic simulation box
+        epsilon: LJ energy parameter (default: 1.0 in reduced units)
+        sigma: LJ length parameter (default: 1.0 in reduced units)
+
+    Returns:
+        Tuple of (forces, total_potential_energy, virial_sum)
+        - forces: Array of shape (n_particles, dimensions)
+        - total_potential_energy: Float, sum of all pairwise potentials
+        - virial_sum: Float, (1/2) * sum_ij r_ij * dU/dr_ij
+    """
+    n_particles = positions.shape[0]
+    forces = np.zeros_like(positions)
+    total_potential = 0.0
+    virial_sum = 0.0
+
+    for i in range(n_particles):
+        for j in range(i + 1, n_particles):
+            delta = positions[i] - positions[j]
+            delta = (delta + box_size / 2) % box_size - box_size / 2
+            distance = np.linalg.norm(delta)
+
+            if distance < 0.01 * sigma:
+                continue
+
+            total_potential += lennard_jones_potential(distance, epsilon, sigma)
+            force_mag = lennard_jones_force_magnitude(distance, epsilon, sigma)
+
+            # r * dU/dr = -force_mag * distance  (F = -dU/dr, so dU/dr = -force_mag)
+            virial_sum += -force_mag * distance
+
+            force_vector = force_mag * delta / distance
+            forces[i] += force_vector
+            forces[j] -= force_vector
+
+    # The (1/2) factor from the pressure formula convention
+    virial_sum *= 0.5
+
+    return forces, total_potential, virial_sum
+
+
+def forces_and_potential_cell_list(positions: np.ndarray, box_size: float,
+                                   epsilon: float = 1.0, sigma: float = 1.0) -> Tuple[np.ndarray, float, float]:
     """
     Compute forces, total potential energy, and virial sum from Lennard-Jones interactions.
 
@@ -229,6 +282,19 @@ def forces_and_potential(positions: np.ndarray, box_size: float,
     r_cutoff = LJ_CUTOFF * sigma
     return _forces_and_potential_cell_list(positions, box_size, r_cutoff,
                                           epsilon, sigma)
+
+
+# Default method — overridden by set_force_method()
+forces_and_potential = forces_and_potential_bruteforce
+
+
+def set_force_method(use_cell_list: bool):
+    """Switch between brute-force and cell-list force computation globally."""
+    global forces_and_potential
+    if use_cell_list:
+        forces_and_potential = forces_and_potential_cell_list
+    else:
+        forces_and_potential = forces_and_potential_bruteforce
 
 
 def apply_periodic_boundaries(positions: np.ndarray, box_size: float) -> np.ndarray:
@@ -577,8 +643,54 @@ def _pair_correlation_counts(positions, box_size, n_bins, r_max):
     return counts
 
 
-def pair_correlation(positions: np.ndarray, box_size: float,
-                     n_bins: int = 100, r_max: float = None) -> Tuple[np.ndarray, np.ndarray]:
+def pair_correlation_bruteforce(positions: np.ndarray, box_size: float,
+                                n_bins: int = 100, r_max: float = None) -> Tuple[np.ndarray, np.ndarray]:
+    """
+    Compute the pair correlation function g(r) for a single configuration.
+
+    Brute-force O(N^2) pair loop. Makes a histogram of all pairwise distances,
+    then normalises by the expected count in each shell for a homogeneous system:
+        g(r) = (2V / N(N-1)) * <n(r)> / (4 pi r^2 dr)
+
+    Args:
+        positions: Array of shape (n_particles, 3) with particle positions
+        box_size: Simulation box side length
+        n_bins: Number of histogram bins (default: 100)
+        r_max: Maximum distance to consider; defaults to box_size / 2
+
+    Returns:
+        Tuple of (r_centres, g_r)
+        - r_centres: Mid-points of each distance bin
+        - g_r: Pair correlation function values
+    """
+    if r_max is None:
+        r_max = box_size / 2.0
+
+    n_particles = positions.shape[0]
+    volume = box_size**3
+    dr = r_max / n_bins
+    counts = np.zeros(n_bins)
+
+    for i in range(n_particles):
+        for j in range(i + 1, n_particles):
+            delta = positions[i] - positions[j]
+            delta = (delta + box_size / 2) % box_size - box_size / 2
+            distance = np.linalg.norm(delta)
+            if distance < r_max:
+                bin_idx = int(distance / dr)
+                if bin_idx < n_bins:
+                    counts[bin_idx] += 1
+
+    r_centres = (np.arange(n_bins) + 0.5) * dr
+    shell_volumes = 4 * np.pi * r_centres**2 * dr
+    norm = 2 * volume / (n_particles * (n_particles - 1))
+    g_r = norm * counts / shell_volumes
+
+    return r_centres, g_r
+
+
+def pair_correlation_cell_list(positions: np.ndarray, box_size: float,
+                               n_bins: int = 100, r_max: float = None) -> Tuple[np.ndarray, np.ndarray]:
     """
     Compute the pair correlation function g(r) for a single configuration.
 
@@ -612,6 +724,19 @@ def pair_correlation(positions: np.ndarray, box_size: float,
     g_r = norm * counts / shell_volumes
 
     return r_centres, g_r
+
+
+# Default method — overridden by set_pair_correlation_method()
+pair_correlation = pair_correlation_bruteforce
+
+
+def set_pair_correlation_method(use_cell_list: bool):
+    """Switch between brute-force and cell-list g(r) computation globally."""
+    global pair_correlation
+    if use_cell_list:
+        pair_correlation = pair_correlation_cell_list
+    else:
+        pair_correlation = pair_correlation_bruteforce
 
 
 def pressure(virial_sum: float, n_particles: int,
@@ -777,7 +902,18 @@ def main():
                         help="Run phase study (gas/liquid/solid or all three)")
     parser.add_argument("--n-runs", type=int, default=10,
                         help="Number of independent runs for error estimation (default: 10)")
+    parser.add_argument("--n-cells", type=int, default=3,
+                        help="FCC supercell size; N = 4*n_cells^3 particles (default: 3 \u2192 108)")
+    parser.add_argument("--bonus", action="store_true",
+                        help="Use cell-list + Numba O(N) algorithm (bonus point)")
     args = parser.parse_args()
+
+    # Switch to cell-list methods when --bonus is used
+    if args.bonus:
+        set_force_method(True)
+        set_pair_correlation_method(True)
+
+    suffix = "_bonus" if args.bonus else ""
 
     # ------------------------------------------------------------------
     # Phase study (Lecture 5 final milestone)
@@ -793,7 +929,8 @@ def main():
         for phase in phases:
             rho = phase_params[phase]["density"]
             temp = phase_params[phase]["temperature"]
-            print(f"\n=== Phase: {phase.upper()}  rho={rho}  T={temp} ===")
+            n_particles = 4 * args.n_cells**3
+            print(f"\n=== Phase: {phase.upper()}  rho={rho}  T={temp}  N={n_particles} ===")
 
             all_pressures = []
             g_r_sum = None
@@ -801,7 +938,7 @@ def main():
 
             for run in range(args.n_runs):
                 print(f"  Run {run + 1}/{args.n_runs}")
-                p_mean, _, r, g_r = run_phase(rho, temp)
+                p_mean, _, r, g_r = run_phase(rho, temp, n_cells=args.n_cells)
                 all_pressures.append(p_mean)
                 g_r_sum = g_r if g_r_sum is None else g_r_sum + g_r
                 r_centres = r
@@ -812,9 +949,9 @@ def main():
             print(f"\n  Pressure: {all_pressures.mean():.4f} ± "
                   f"{all_pressures.std() / np.sqrt(args.n_runs):.4f} (std of mean)")
 
-            np.save(f'data/g_r_{phase}.npy', np.column_stack([r_centres, g_r_avg]))
-            np.save(f'data/pressure_{phase}.npy', all_pressures)
-            print(f"  Saved data/g_r_{phase}.npy and data/pressure_{phase}.npy")
+            np.save(f'data/g_r_{phase}{suffix}.npy', np.column_stack([r_centres, g_r_avg]))
+            np.save(f'data/pressure_{phase}{suffix}.npy', all_pressures)
+            print(f"  Saved data/g_r_{phase}{suffix}.npy and data/pressure_{phase}{suffix}.npy")
 
         return
 
@@ -887,15 +1024,15 @@ def main():
             n_particles, box_size, n_steps, dt,
             temperature, dimensions, track_energy=True)
 
-    np.save('data/trajectories.npy', trajectories)
+    np.save(f'data/trajectories{suffix}.npy', trajectories)
     if energies is not None:
-        np.save('data/energies.npy', energies)
+        np.save(f'data/energies{suffix}.npy', energies)
 
     print()
     print("Simulation complete!")
-    print(f"Trajectories saved to 'data/trajectories.npy' with shape: {trajectories.shape}")
+    print(f"Trajectories saved to 'data/trajectories{suffix}.npy' with shape: {trajectories.shape}")
     if energies is not None:
-        print(f"Energies saved to 'data/energies.npy' with shape: {energies.shape}")
+        print(f"Energies saved to 'data/energies{suffix}.npy' with shape: {energies.shape}")
         print(f"Final energy - KE: {energies[-1, 0]:.3f}, PE: {energies[-1, 1]:.3f}, "
               f"Total: {energies[-1, 2]:.3f}")
     print("Run 'python visualize.py' to visualize the results.")
