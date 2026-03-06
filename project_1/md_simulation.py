@@ -12,8 +12,10 @@ Date: February 2026
 import argparse
 import numpy as np
 from typing import Tuple
+from numba import njit
 
 
+@njit
 def lennard_jones_potential(distance: float, epsilon: float = 1.0, sigma: float = 1.0) -> float:
     """
     Calculate Lennard-Jones potential energy for a given distance.
@@ -32,6 +34,7 @@ def lennard_jones_potential(distance: float, epsilon: float = 1.0, sigma: float 
     return 4 * epsilon * (sigma_over_r**12 - sigma_over_r**6)
 
 
+@njit
 def lennard_jones_force_magnitude(distance: float, epsilon: float = 1.0, sigma: float = 1.0) -> float:
     """
     Calculate magnitude of Lennard-Jones force from the potential.
@@ -51,13 +54,162 @@ def lennard_jones_force_magnitude(distance: float, epsilon: float = 1.0, sigma: 
     return 24 * epsilon / distance * (2 * sigma_over_r**12 - sigma_over_r**6)
 
 
+@njit
+def _build_cell_list(positions, box_size, r_cutoff):
+    """
+    Build a cell list for fast neighbor lookup.
+
+    Divides the simulation box into cells of size >= r_cutoff. Each particle is
+    assigned to a cell based on its position. Returns a head/next linked-list
+    representation for iterating over particles in each cell.
+
+    Args:
+        positions: Array of shape (n_particles, 3) with particle positions
+        box_size: Size of the periodic simulation box
+        r_cutoff: Interaction cutoff distance (determines cell size)
+
+    Returns:
+        Tuple of (head, next_particle, n_cells_per_side)
+        - head: Array of shape (n_total_cells,), first particle in each cell (-1 if empty)
+        - next_particle: Array of shape (n_particles,), next particle in same cell (-1 if last)
+        - n_cells_per_side: Number of cells along each axis
+    """
+    n_cells_per_side = max(int(box_size / r_cutoff), 3)
+    cell_size = box_size / n_cells_per_side
+    n_total_cells = n_cells_per_side ** 3
+    n_particles = positions.shape[0]
+
+    head = np.full(n_total_cells, -1, dtype=np.int64)
+    next_particle = np.full(n_particles, -1, dtype=np.int64)
+
+    for i in range(n_particles):
+        cx = int(positions[i, 0] / cell_size) % n_cells_per_side
+        cy = int(positions[i, 1] / cell_size) % n_cells_per_side
+        cz = int(positions[i, 2] / cell_size) % n_cells_per_side
+        cell_idx = cx * n_cells_per_side**2 + cy * n_cells_per_side + cz
+        next_particle[i] = head[cell_idx]
+        head[cell_idx] = i
+
+    return head, next_particle, n_cells_per_side
+
+
+@njit
+def _forces_and_potential_cell_list(positions, box_size, r_cutoff,
+                                    epsilon, sigma):
+    """
+    Compute forces, potential energy, and virial sum using cell lists.
+
+    Instead of looping over all N*(N-1)/2 pairs, only pairs within neighboring
+    cells are checked. For short-range potentials with r_cutoff << box_size this
+    reduces the cost from O(N^2) to O(N).
+
+    Args:
+        positions: Array of shape (n_particles, 3) with particle positions
+        box_size: Size of the periodic simulation box
+        r_cutoff: Interaction cutoff distance
+        epsilon: LJ energy parameter
+        sigma: LJ length parameter
+
+    Returns:
+        Tuple of (forces, total_potential, virial_sum)
+    """
+    n_particles = positions.shape[0]
+    forces = np.zeros((n_particles, 3))
+    total_potential = 0.0
+    virial_sum = 0.0
+
+    head, next_particle, n_cells_per_side = _build_cell_list(
+        positions, box_size, r_cutoff)
+
+    half_box = box_size / 2.0
+    r_cutoff_sq = r_cutoff * r_cutoff
+
+    for cx in range(n_cells_per_side):
+        for cy in range(n_cells_per_side):
+            for cz in range(n_cells_per_side):
+                cell_a = cx * n_cells_per_side**2 + cy * n_cells_per_side + cz
+
+                # Loop over 27 neighboring cells (including self)
+                for dx in range(-1, 2):
+                    for dy in range(-1, 2):
+                        for dz in range(-1, 2):
+                            nx = (cx + dx) % n_cells_per_side
+                            ny = (cy + dy) % n_cells_per_side
+                            nz = (cz + dz) % n_cells_per_side
+                            cell_b = nx * n_cells_per_side**2 + ny * n_cells_per_side + nz
+
+                            # Avoid double-counting: only process cell_b >= cell_a
+                            if cell_b < cell_a:
+                                continue
+
+                            i = head[cell_a]
+                            while i != -1:
+                                if cell_a == cell_b:
+                                    j = next_particle[i]
+                                else:
+                                    j = head[cell_b]
+
+                                while j != -1:
+                                    d0 = positions[i, 0] - positions[j, 0]
+                                    d1 = positions[i, 1] - positions[j, 1]
+                                    d2 = positions[i, 2] - positions[j, 2]
+
+                                    # Minimum image convention
+                                    if d0 > half_box:
+                                        d0 -= box_size
+                                    elif d0 < -half_box:
+                                        d0 += box_size
+                                    if d1 > half_box:
+                                        d1 -= box_size
+                                    elif d1 < -half_box:
+                                        d1 += box_size
+                                    if d2 > half_box:
+                                        d2 -= box_size
+                                    elif d2 < -half_box:
+                                        d2 += box_size
+
+                                    dist_sq = d0*d0 + d1*d1 + d2*d2
+
+                                    if dist_sq < r_cutoff_sq and dist_sq > 1e-4:
+                                        distance = np.sqrt(dist_sq)
+                                        total_potential += lennard_jones_potential(
+                                            distance, epsilon, sigma)
+                                        force_mag = lennard_jones_force_magnitude(
+                                            distance, epsilon, sigma)
+
+                                        virial_sum += -force_mag * distance
+
+                                        fx = force_mag * d0 / distance
+                                        fy = force_mag * d1 / distance
+                                        fz = force_mag * d2 / distance
+                                        forces[i, 0] += fx
+                                        forces[i, 1] += fy
+                                        forces[i, 2] += fz
+                                        forces[j, 0] -= fx
+                                        forces[j, 1] -= fy
+                                        forces[j, 2] -= fz
+
+                                    j = next_particle[j]
+
+                                i = next_particle[i]
+
+    virial_sum *= 0.5
+    return forces, total_potential, virial_sum
+
+
+# Cutoff distance for LJ interactions (standard choice: 2.5 sigma)
+LJ_CUTOFF = 2.5
+
+
 def forces_and_potential(positions: np.ndarray, box_size: float,
                          epsilon: float = 1.0, sigma: float = 1.0) -> Tuple[np.ndarray, float, float]:
     """
     Compute forces, total potential energy, and virial sum from Lennard-Jones interactions.
 
-    All three quantities are computed in a single pair-loop over particles.
-    Uses the minimum image convention for periodic boundary conditions.
+    Uses a cell-list algorithm with Numba JIT compilation for O(N) scaling.
+    Only pairs within r_cutoff = 2.5 sigma are considered, matching the standard
+    truncated LJ potential. The minimum image convention is applied for periodic
+    boundary conditions.
 
     The virial sum W = (1/2) * sum_i sum_{j>i} r_ij * dU/dr_ij enters the pressure via:
         mP / (k_B T rho) = 1 - W / (3 N k_B T)
@@ -74,34 +226,9 @@ def forces_and_potential(positions: np.ndarray, box_size: float,
         - total_potential_energy: Float, sum of all pairwise potentials
         - virial_sum: Float, (1/2) * sum_ij r_ij * dU/dr_ij
     """
-    n_particles = positions.shape[0]
-    forces = np.zeros_like(positions)
-    total_potential = 0.0
-    virial_sum = 0.0
-
-    for i in range(n_particles):
-        for j in range(i + 1, n_particles):
-            delta = positions[i] - positions[j]
-            delta = (delta + box_size / 2) % box_size - box_size / 2
-            distance = np.linalg.norm(delta)
-
-            if distance < 0.01 * sigma:
-                continue
-
-            total_potential += lennard_jones_potential(distance, epsilon, sigma)
-            force_mag = lennard_jones_force_magnitude(distance, epsilon, sigma)
-
-            # r * dU/dr = -force_mag * distance  (F = -dU/dr, so dU/dr = -force_mag)
-            virial_sum += -force_mag * distance
-
-            force_vector = force_mag * delta / distance
-            forces[i] += force_vector
-            forces[j] -= force_vector
-
-    # The (1/2) factor from the pressure formula convention
-    virial_sum *= 0.5
-
-    return forces, total_potential, virial_sum
+    r_cutoff = LJ_CUTOFF * sigma
+    return _forces_and_potential_cell_list(positions, box_size, r_cutoff,
+                                          epsilon, sigma)
 
 
 def apply_periodic_boundaries(positions: np.ndarray, box_size: float) -> np.ndarray:
@@ -369,13 +496,94 @@ def kinetic_energy(velocities: np.ndarray, mass: float = 1.0) -> float:
     return 0.5 * mass * np.sum(velocities**2)
 
 
+@njit
+def _pair_correlation_counts(positions, box_size, n_bins, r_max):
+    """
+    Histogram pairwise distances using cell lists for O(N) scaling.
+
+    Only pairs within r_max are binned, using a cell-list to avoid the full
+    N*(N-1)/2 loop. The minimum image convention handles periodic boundaries.
+
+    Args:
+        positions: Array of shape (n_particles, 3) with particle positions
+        box_size: Simulation box side length
+        n_bins: Number of histogram bins
+        r_max: Maximum distance to consider
+
+    Returns:
+        counts: Array of shape (n_bins,) with pair counts per bin
+    """
+    counts = np.zeros(n_bins)
+    dr = r_max / n_bins
+    half_box = box_size / 2.0
+    r_max_sq = r_max * r_max
+
+    head, next_particle, n_cells_per_side = _build_cell_list(
+        positions, box_size, r_max)
+
+    for cx in range(n_cells_per_side):
+        for cy in range(n_cells_per_side):
+            for cz in range(n_cells_per_side):
+                cell_a = cx * n_cells_per_side**2 + cy * n_cells_per_side + cz
+
+                for dx_off in range(-1, 2):
+                    for dy_off in range(-1, 2):
+                        for dz_off in range(-1, 2):
+                            nx = (cx + dx_off) % n_cells_per_side
+                            ny = (cy + dy_off) % n_cells_per_side
+                            nz = (cz + dz_off) % n_cells_per_side
+                            cell_b = nx * n_cells_per_side**2 + ny * n_cells_per_side + nz
+
+                            if cell_b < cell_a:
+                                continue
+
+                            i = head[cell_a]
+                            while i != -1:
+                                if cell_a == cell_b:
+                                    j = next_particle[i]
+                                else:
+                                    j = head[cell_b]
+
+                                while j != -1:
+                                    d0 = positions[i, 0] - positions[j, 0]
+                                    d1 = positions[i, 1] - positions[j, 1]
+                                    d2 = positions[i, 2] - positions[j, 2]
+
+                                    if d0 > half_box:
+                                        d0 -= box_size
+                                    elif d0 < -half_box:
+                                        d0 += box_size
+                                    if d1 > half_box:
+                                        d1 -= box_size
+                                    elif d1 < -half_box:
+                                        d1 += box_size
+                                    if d2 > half_box:
+                                        d2 -= box_size
+                                    elif d2 < -half_box:
+                                        d2 += box_size
+
+                                    dist_sq = d0*d0 + d1*d1 + d2*d2
+
+                                    if dist_sq < r_max_sq:
+                                        distance = np.sqrt(dist_sq)
+                                        bin_idx = int(distance / dr)
+                                        if bin_idx < n_bins:
+                                            counts[bin_idx] += 1
+
+                                    j = next_particle[j]
+
+                                i = next_particle[i]
+
+    return counts
+
+
 def pair_correlation(positions: np.ndarray, box_size: float,
                      n_bins: int = 100, r_max: float = None) -> Tuple[np.ndarray, np.ndarray]:
     """
     Compute the pair correlation function g(r) for a single configuration.
 
-    Makes a histogram of all pairwise distances, then normalises by the
-    expected count in each shell for a homogeneous (ideal-gas) system:
+    Uses a cell-list algorithm with Numba JIT for O(N) histogram accumulation.
+    Normalises by the expected count in each shell for a homogeneous system:
         g(r) = (2V / N(N-1)) * <n(r)> / (4 pi r^2 dr)
 
     Args:
@@ -395,21 +603,11 @@ def pair_correlation(positions: np.ndarray, box_size: float,
     n_particles = positions.shape[0]
     volume = box_size**3
     dr = r_max / n_bins
-    counts = np.zeros(n_bins)
 
-    for i in range(n_particles):
-        for j in range(i + 1, n_particles):
-            delta = positions[i] - positions[j]
-            delta = (delta + box_size / 2) % box_size - box_size / 2
-            distance = np.linalg.norm(delta)
-            if distance < r_max:
-                bin_idx = int(distance / dr)
-                if bin_idx < n_bins:
-                    counts[bin_idx] += 1
+    counts = _pair_correlation_counts(positions, box_size, n_bins, r_max)
 
     r_centres = (np.arange(n_bins) + 0.5) * dr
     shell_volumes = 4 * np.pi * r_centres**2 * dr
-    # Normalisation factor: 2V / (N*(N-1))
     norm = 2 * volume / (n_particles * (n_particles - 1))
     g_r = norm * counts / shell_volumes
 
