@@ -11,6 +11,7 @@ Run:
 Author: CMPH 2026 Project 1
 """
 
+import argparse
 import numpy as np
 import matplotlib.pyplot as plt
 
@@ -32,12 +33,12 @@ PHASE_PARAMS = {
 }
 
 
-def load_phase_data() -> dict:
+def load_phase_data(suffix: str = "") -> dict:
     """Load g(r) and pressure arrays for all three phases from data/."""
     data = {}
     for phase in PHASES:
-        gr_data = np.load(f"data/g_r_{phase}.npy")
-        pressures = np.load(f"data/pressure_{phase}.npy")
+        gr_data = np.load(f"data/g_r_{phase}{suffix}.npy")
+        pressures = np.load(f"data/pressure_{phase}{suffix}.npy")
         data[phase] = {
             "r": gr_data[:, 0],
             "g_r": gr_data[:, 1],
@@ -46,7 +47,7 @@ def load_phase_data() -> dict:
     return data
 
 
-def plot_pair_correlation(data: dict):
+def plot_pair_correlation(data: dict, suffix: str = ""):
     """
     Plot g(r) for all three phases on one figure with shared axes.
 
@@ -71,12 +72,12 @@ def plot_pair_correlation(data: dict):
 
     fig.suptitle("Pair Correlation Function g(r) — Three Phases of Argon", fontsize=13)
     plt.tight_layout()
-    plt.savefig("figures/pair_correlation.png", dpi=150)
-    print("Saved figures/pair_correlation.png")
+    plt.savefig(f"figures/pair_correlation{suffix}.png", dpi=150)
+    print(f"Saved figures/pair_correlation{suffix}.png")
     plt.show()
 
 
-def plot_pressure(data: dict):
+def plot_pressure(data: dict, suffix: str = ""):
     """
     Bar chart of mean pressure ± std-of-mean for each phase.
 
@@ -112,8 +113,8 @@ def plot_pressure(data: dict):
                 ha="center", va="bottom", fontsize=9)
 
     plt.tight_layout()
-    plt.savefig("figures/pressure.png", dpi=150)
-    print("Saved figures/pressure.png")
+    plt.savefig(f"figures/pressure{suffix}.png", dpi=150)
+    print(f"Saved figures/pressure{suffix}.png")
     plt.show()
 
 
@@ -134,10 +135,16 @@ def print_summary(data: dict):
 
 def main():
     """Load phase data and produce all plots."""
-    data = load_phase_data()
+    parser = argparse.ArgumentParser(description="Plot phase study results")
+    parser.add_argument("--bonus", action="store_true",
+                        help="Load bonus-point data (*_bonus.npy) and save *_bonus.png")
+    args = parser.parse_args()
+
+    suffix = "_bonus" if args.bonus else ""
+    data = load_phase_data(suffix)
     print_summary(data)
-    plot_pair_correlation(data)
-    plot_pressure(data)
+    plot_pair_correlation(data, suffix)
+    plot_pressure(data, suffix)
 
 
 if __name__ == "__main__":

@@ -8,6 +8,7 @@ Author: COP 2026 Project 1
 Date: February 2026
 """
 
+import argparse
 import numpy as np
 import matplotlib.pyplot as plt
 from matplotlib.animation import FuncAnimation
@@ -200,11 +201,19 @@ def main():
     """
     Main function to load and visualize trajectories.
     """
+    parser = argparse.ArgumentParser(description="Visualize MD trajectories")
+    parser.add_argument("--bonus", action="store_true",
+                        help="Load bonus-point data (trajectories_bonus.npy)")
+    args = parser.parse_args()
+
+    suffix = "_bonus" if args.bonus else ""
+
     # Load trajectories
+    fname = f'data/trajectories{suffix}.npy'
     try:
-        trajectories = np.load('data/trajectories.npy')
+        trajectories = np.load(fname)
     except FileNotFoundError:
-        print("Error: 'data/trajectories.npy' not found.")
+        print(f"Error: '{fname}' not found.")
         print("Please run 'python md_simulation.py' first.")
         return
     
