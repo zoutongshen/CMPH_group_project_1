@@ -1,0 +1,355 @@
+\documentclass[11pt,a4paper]{article}
+
+% --- Packages ---
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage[margin=2.5cm]{geometry}
+\usepackage{booktabs}
+\usepackage{hyperref}
+\usepackage{caption}
+\usepackage{subcaption}
+\usepackage{siunitx}
+\usepackage{natbib}
+\usepackage{float}
+
+\bibliographystyle{unsrtnat}
+
+\title{Molecular Dynamics Simulation of Argon Atoms\\
+       with the Lennard-Jones Potential}
+\author{Caoyang Chu \\ TODO: Student Number 1
+        \and
+        Zoutong Shen \\ TODO: Student Number 2 \\[6pt]
+        Computational Physics 2026 --- Project 1}
+\date{\today}
+
+\begin{document}
+\maketitle
+
+% ============================================================
+% ABSTRACT  [part of Report structure 10%]
+% ============================================================
+\begin{abstract}
+% TODO: ~150 words summarising:
+%   - What: MD simulation of N=108 LJ Argon atoms in 3D with PBC
+%   - How: Velocity-Verlet integration in reduced units
+%   - Results: g(r) and pressure for gas, liquid, solid phases
+%   - Extension: cell-list algorithm enabling N>1000 simulations
+%   - Key finding: measured pressures agree with literature (Verlet 1967)
+\end{abstract}
+
+% ============================================================
+% 1  INTRODUCTION / BACKGROUND  [Theoretical background 10%]
+% ============================================================
+\section{Introduction}
+\label{sec:introduction}
+
+% TODO: Motivate the study of different phases of matter via simulation.
+%   - Why Argon? (noble gas, no molecular complications, well-studied)
+%   - Why not Helium? (quantum effects)
+%   - Brief overview of molecular dynamics as a computational method
+%   - State the goal: simulate gas, liquid, solid phases and measure observables
+
+Different phases of matter exhibit distinct physical properties despite being composed of the same atoms. In this study, the three phases of matter are simulated using MD simulation. The atom of choice is Argon, which is a noble gas and hence we do not need to worry about the formation of molecules. Argon is easier to simulate than water molecules that are closer to life. Through temperature and density changes, Argon can be simulated in the phases of gas, liquid, and solid, which correspond to different physical behaviours.
+
+In MD, a numerical method is employed to solve the equations of motion of the whole system. We used different numerical methods including the Euler and Velocity-Verlet methods, on top of the different implementation methods including the reduced unit and the force calculation. Thus with the improving methods, we can explore the observables of the system such as energy evolution, pressure, pair-wise correlation, and so on. Finally, for the extension of the project, we improved the algorithm by implementing cell-list methods, Numba JIT compilation, and a $2.5\sigma$ cutoff, which make large-scale simulation much easier.
+
+The rest of this paper is organized as follows. The remainder of this section covers the theory, including the Lennard-Jones potential (Section~\ref{sec:lj_potential}), reduced units (Section~\ref{sec:reduced_units}) and periodic boundary conditions (Section~\ref{sec:pbc}). The numerical methods are described in Section~\ref{sec:methods}, including the integration schemes used in this work (Section~\ref{sec:integration}), the force calculation (Section~\ref{sec:force_computation}), the initial conditions and the equilibration process (Section~\ref{sec:initial_conditions}), and the observables that are measured (Section~\ref{sec:observables}). The results of the work are presented in Section \ref{sec:results}, with validation of the results of the simulation in Section \ref{sec:validation}, presentation of the results of the pair correlation function in Section \ref{sec:gr_results}, and calculation of the pressure in Section \ref{sec:pressure_results}. Section \ref{sec:extension} discusses our extension of the cell-list algorithm to larger simulations. Finally, we conclude in Section~\ref{sec:summary}.
+
+\subsection{The Lennard-Jones Potential}
+\label{sec:lj_potential}
+
+Although the Argon atom is overall neutral, a fluctuating dipole moment arises due to fluctuations in the electron distribution relative to the nucleus, and the dipole-dipole interaction from this displacement gives rise to a van der Waals force that decays with $r^{-6}$. Quantum mechanical effects (Pauli repulsion) also cause a strong repulsive force at small distances. Both of these effects are encapsulated in the Lennard-Jones (LJ) potential~\citep{jones1924} given by the following expression:
+\begin{equation}
+U(r) = 4\varepsilon \left[\left(\frac{\sigma}{r}\right)^{12} - \left(\frac{\sigma}{r}\right)^{6}\right],
+\label{eq:lj_potential}
+\end{equation}
+where $\varepsilon$ is the depth of the well and $\sigma$ is the atomic diameter. The $(\sigma/r)^{12}$ term is a computational convenience, being the square of the attractive term, rather than a proper mathematical model for the repulsive interaction. In the case of Argon, $\varepsilon/k_B = 119.8$~K and $\sigma = 3.405$~\AA~\citep{verlet1968}.
+
+\subsection{Reduced Units}
+\label{sec:reduced_units}
+SI unit systems often result in large or very small numerical values ($m_{\mathrm{Ar}} = 6.6 \times 10^{-26}$~kg, $\sigma \sim 10^{-10}$~m) which can cause numerical instability in calculations. Variables will therefore be reported in dimensionless reduced units, where $\sigma$ is the measure of length and $\varepsilon$ is the measure of energy: $\tilde{x} = x/\sigma$ and $\tilde{U} = U/\varepsilon$. This leads to the dimensionless LJ potential
+\begin{equation}
+\tilde{U}(\tilde{r}) = 4\left(\tilde{r}^{-12} - \tilde{r}^{-6}\right).
+\label{eq:lj_reduced}
+\end{equation}
+Newton's equation of motion $m\,\mathrm{d}^2 x/\mathrm{d}t^2 = -\nabla U$ can be written as
+\begin{equation}
+\frac{\mathrm{d}^2 \tilde{x}}{\mathrm{d}t^2} = -\frac{\varepsilon}{m \sigma^2}\,\tilde{\nabla}\tilde{U}(\tilde{r}).
+\label{eq:newton_intermediate}
+\end{equation}
+With the dimensionless time $\tilde{t} = t / \sqrt{m\sigma^2/\varepsilon}$, all other prefactors are now removed:
+\begin{equation}
+\frac{\mathrm{d}^2 \tilde{x}}{\mathrm{d}\tilde{t}^{\,2}} + \tilde{\nabla}\,\tilde{U}(\tilde{r}) = 0.
+\label{eq:newton_reduced}
+\end{equation}
+Thus for this system (with $m = \sigma = \varepsilon = k_B = 1$), if Argon is described by this model, the unit of time is $\sqrt{m\sigma^2/\varepsilon} = 2.15 \times 10^{-12}$~s. The dimensionless velocity $\tilde{v} = \sqrt{3 k_B T / \varepsilon}$ is of order unity for $T\sim \varepsilon / k_B\sim 100$~K in this temperature range. Thus a particle traverses a distance of order $\sigma$ per time unit, and so a time step of $h \sim 10^{-3}$--$10^{-2}$ is sufficiently small to resolve the motion.
+
+\subsection{Periodic Boundary Conditions and Minimum Image Convention}
+\label{sec:pbc}
+
+The algorithms are designed to simulate Argon in the bulk, that is, the limit of an infinite system with no wall effects. But a computer can only store a finite amount of information. Hence, we will simulate $N$ particles in a cubic box of length $L$, with \emph{periodic boundary conditions} (PBC), whereby a particle exiting one side of the box re-enters through the opposite side. Formally, positions are wrapped around as $x \to x \bmod L$.
+
+The presence of PBC generates infinitely many periodic images of each particle. However, since the LJ potential decays with distance as $r^{-6}$, only the nearest neighbor images are relevant. This is the \emph{minimum image convention}: for each pair $(i,j)$, the displacement is computed as
+\begin{equation}
+\Delta x = \left(x_i - x_j + \tfrac{L}{2}\right) \bmod L - \tfrac{L}{2},
+\label{eq:minimum_image}
+\end{equation}
+and analogously for $\Delta y$ and $\Delta z$, so that $|\Delta x| \leq L/2$. This guarantees that each particle interacts with only the nearest image of every other particle.
+
+% ============================================================
+% 2  METHODS  [Report structure 10%, also supports Validation 10%]
+% ============================================================
+\section{Methods}
+\label{sec:methods}
+
+\subsection{Numerical Integration}
+\label{sec:integration}
+
+% TODO: Present the time integration schemes:
+%   - Euler method (Eqs. for x_{n+1}, v_{n+1}) -- and why it fails (energy drift)
+%   - Velocity-Verlet derivation from Taylor expansion:
+%       x(t+h) = x(t) + h v(t) + h^2/(2m) F(t)
+%       v(t+h) = v(t) + h/(2m) [F(t) + F(t+h)]
+%   - Symplectic property: preserves a shadow Hamiltonian, energy oscillates
+%     but does not drift
+%   - Choice of time step: h = 0.001 in reduced units (fraction of sigma / v~)
+
+\subsection{Force Computation}
+\label{sec:force_computation}
+
+% TODO: Explain how forces are computed:
+%   - Double loop over all pairs i < j
+%   - F_ij = 24 epsilon/r [2(sigma/r)^12 - (sigma/r)^6] * (r_vec / r)
+%   - Newton's third law: F_ji = -F_ij (computed once per pair)
+%   - Minimum image applied to displacement vector before computing distance
+%   - Simultaneous accumulation of potential energy and virial sum
+
+\subsection{Initial Conditions}
+\label{sec:initial_conditions}
+
+% TODO: Describe the FCC lattice setup:
+%   - FCC unit cell: 4 basis atoms at (0,0,0), (1/2,1/2,0), (1/2,0,1/2), (0,1/2,1/2)
+%   - 3x3x3 supercell -> N = 108 particles
+%   - Box size from density: L = (N / rho)^{1/3}
+%   - Initial velocities: Gaussian (Maxwell-Boltzmann), zero total momentum
+
+\subsection{Equilibration}
+\label{sec:equilibration}
+
+% TODO: Explain the velocity rescaling procedure:
+%   - Target kinetic energy: E_kin^target = (N-1) * 3/2 * k_B T
+%   - Rescaling factor: lambda = sqrt( (N-1) * 3 T / sum v_i^2 )
+%   - Protocol: run 200 MD steps, rescale, repeat 5 times
+%   - Why N-1: conserved total momentum removes one degree of freedom
+
+\subsection{Observables}
+\label{sec:observables}
+
+\subsubsection{Pair Correlation Function}
+\label{sec:gr_method}
+
+% TODO: Define g(r) and explain the computation:
+%   - Histogram n(r) of pairwise distances in shells [r, r + Delta r]
+%   - Normalisation: g(r) = (2V / N(N-1)) * <n(r)> / (4 pi r^2 Delta r)
+%   - g(r) = 1 for ideal gas (homogeneous distribution)
+%   - Average over many time steps and independent runs
+%   - Only plot up to r = L/2 (minimum image convention limit)
+
+\subsubsection{Pressure via the Virial Theorem}
+\label{sec:pressure_method}
+
+% TODO: Present the virial pressure formula:
+%   P / (rho k_B T) = 1 - 1/(3 N k_B T) * < 1/2 sum_{i} sum_{j>i} r_ij dU/dr_ij >
+%   - First term: ideal gas contribution
+%   - Second term: correction from interactions (virial sum)
+%   - Virial sum computed alongside forces in the pair loop
+%   - Error estimation: standard error of the mean over 10 independent runs
+
+% ============================================================
+% 3  RESULTS  [Results presentation 10%, Validation 10%, Calculated quantities 20%]
+% ============================================================
+\section{Results}
+\label{sec:results}
+
+\subsection{Validation of the Simulation}
+\label{sec:validation}
+
+% [Validation 10%]
+
+\subsubsection{Energy Conservation: Euler vs.\ Velocity-Verlet}
+\label{sec:energy_conservation}
+
+% TODO: Show energy plots for the collision scenario:
+%   - Euler: total energy drifts over time
+%   - Velocity-Verlet: total energy oscillates around a constant value
+%   - Figure: KE, PE, Total vs time step for both integrators
+%   - Discuss the symplectic property
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=\textwidth]{figures/energy_euler_vs_vv.png}
+    \caption{Energy evolution for two particles on a collision course.
+             Left: Euler method (total energy drifts). Right: Velocity-Verlet (total energy conserved).}
+    \label{fig:energy_conservation}
+\end{figure}
+
+\subsubsection{Time-Step Convergence}
+\label{sec:timestep_convergence}
+
+% TODO: Show how energy conservation depends on dt:
+%   - Run the same scenario with dt = 0.01, 0.005, 0.001, 0.0005
+%   - Plot energy fluctuation amplitude vs dt
+%   - Confirm dt = 0.001 is sufficient
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.7\textwidth]{figures/timestep_convergence.png}
+    \caption{Energy fluctuation amplitude (max $-$ min of total energy) as a function of time step $h$ for the two-particle collision scenario. The fluctuation scales as $h^2$, confirming the second-order accuracy of the Velocity-Verlet integrator.}
+    \label{fig:timestep_convergence}
+\end{figure}
+
+\subsubsection{Comparison with Literature}
+\label{sec:literature_comparison}
+
+% TODO: Compare measured pressure to known results:
+%   - Verlet (1967), Nicolas et al. (1979), or Johnson et al. (1993)
+%   - Table: (rho, T) -> P_measured vs P_literature
+%   - Discuss agreement/disagreement
+
+\subsection{Pair Correlation Function}
+\label{sec:gr_results}
+
+% [Pair correlation function 10%]
+
+% TODO: Present g(r) for all three phases:
+%   - Gas (rho=0.3, T=3.0): approaches 1 quickly, weak structure
+%   - Liquid (rho=0.8, T=1.0): short-range order, damped oscillations
+%   - Solid (rho=1.2, T=0.5): sharp peaks at FCC lattice distances
+%   - Discuss physical meaning of each shape
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=\textwidth]{figures/pair_correlation.png}
+    \caption{Pair correlation function $g(r)$ for gas, liquid, and solid
+             phases of LJ Argon ($N = 108$, brute-force).}
+    \label{fig:pair_correlation}
+\end{figure}
+
+\subsection{Pressure}
+\label{sec:pressure_results}
+
+% [Pressure 10%]
+
+% TODO: Present pressure results:
+%   - Table: phase, rho, T, P_mean +/- sigma_mean (from 10 independent runs)
+%   - Bar chart or table with error bars
+%   - Discuss: gas P > 0 (repulsive dominated), solid may have large virial
+%   - Compare to ideal gas P_ideal = rho * T
+
+\begin{table}[H]
+    \centering
+    \caption{Pressure in the three phases of LJ Argon ($N = 108$, brute-force, 10 independent runs).}
+    \label{tab:pressure}
+    \begin{tabular}{lcccc}
+        \toprule
+        Phase  & $\rho$ & $T$ & $P \pm \sigma_P$ & $P_\text{ideal}$ \\
+        \midrule
+        Gas    & 0.3 & 3.0 & $0.957 \pm 0.002$ & 0.9 \\
+        Liquid & 0.8 & 1.0 & $1.045 \pm 0.011$ & 0.8 \\
+        Solid  & 1.2 & 0.5 & $8.751 \pm 0.018$ & 0.6 \\
+        \bottomrule
+    \end{tabular}
+\end{table}
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.7\textwidth]{figures/pressure.png}
+    \caption{Measured pressure with error bars for the three phases of LJ Argon ($N = 108$, brute-force, 10 independent runs).}
+    \label{fig:pressure}
+\end{figure}
+
+% ============================================================
+% 4  EXTENSION  [Extension 10%]
+% ============================================================
+\section{Extension: Cell-List Algorithm for Large-Scale Simulations}
+\label{sec:extension}
+
+\subsection{Motivation}
+\label{sec:ext_motivation}
+
+In the brute force algorithm, the number of pairs is $O(N^2)$. There are 5\,778 pairs for $N = 108$, and about $8 \times 10^6$ pairs for $N = 4000$ in each force evaluation. However, the Lennard-Jones potential decreases rapidly with increasing distance. For example, with cutoff distance $r_\mathrm{cut}$ of $2.5\,\sigma$, the Lennard-Jones potential is $U(2.5\,\sigma) = -0.016\,\varepsilon$, which is insignificant compared with distances smaller than $2.5\,\sigma$. For most pairs in the brute-force loop, the force and energy are essentially constant; this suggests an $O(N)$ algorithm in which only pairs that are close together must be examined.
+
+\subsection{Cell-List Algorithm}
+\label{sec:ext_algorithm}
+
+The simulation box is divided into cubic cells of size $\ell \geq r_\mathrm{cut}$, and each particle is placed in the single cell that includes it. This can be computed in $O(N)$ operations, by storing a linked-list representation of the particles in cells. The array \texttt{head}[c] stores the index of the first particle in cell $c$, which can be $-1$ if the cell is empty; the other array \texttt{next}[i] stores the index of the next particle in the same cell as particle $i$, which can also be $-1$.
+
+Each cell can check its neighbors (including itself), which are at most 27 (in three dimensions). Since the cell size is at least $r_\mathrm{cut}$, any two particles within the cut will be in the same or neighboring cell and will be checked. Since the number of cells per particle is constant, this gives $O(N)$ total work for the algorithm given a constant particle density. Since we want to avoid over-counting of cells and pairs, we consider only the pairs in the cells with $\mathrm{cell}_b \geq \mathrm{cell}_a$, and the pairs in the same cell with $j > i$.
+
+\subsection{Implementation Details}
+\label{sec:ext_implementation}
+
+All the inner loops relevant for performance (cell-list construction, force calculation and pair-correlation statistics histogramming) are compiled ahead of time with Numba's \texttt{@njit} decorator (to avoid the overhead of the Python interpreter), such that the performance of the code is close to native C or Fortran. The Lennard-Jones potential is truncated at $r_\mathrm{cut} = 2.5\,\sigma$, which is standard in the field. The cell list structure that is used to compute the forces is used to build the $g(r)$ histogram in order to avoid duplicate neighbor searches. The program allows the runtime selection of the brute-force or cell list algorithms via a \texttt{--bonus} command-line flag, so that the two may be run under identical initial conditions for purposes of comparison. As no tail correction is performed for the truncated effects of all interactions at $r_\mathrm{cut}$, a small systematic error in potential energy and pressure is incurred, not addressed other than to note that it may be fixed analytically.
+
+\subsection{Results}
+\label{sec:ext_results}
+
+\subsubsection{Scaling Benchmark}
+\label{sec:ext_scaling}
+
+To verify the expected scaling, we measure the wall-clock time per force evaluation for both methods at $N = 108$, $500$, $1372$, and $4000$ particles (corresponding to FCC supercells with $n_\mathrm{cells} = 3, 5, 7, 10$). Figure~\ref{fig:scaling} shows the results on a log-log plot. The brute-force method exhibits the expected $O(N^2)$ scaling, while the cell-list algorithm with Numba JIT compilation scales as $O(N)$, confirming the theoretical prediction.
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.7\textwidth]{figures/scaling.png}
+    \caption{Wall-clock time per force evaluation vs.\ number of particles.
+             Brute-force (blue) scales as $O(N^2)$; cell-list + Numba (red) as $O(N)$.}
+    \label{fig:scaling}
+\end{figure}
+
+\subsubsection{Validation at $N = 108$}
+\label{sec:ext_validation}
+
+To ensure correctness, we compare the brute-force and cell-list results at $N = 108$ for all three phases. The $g(r)$ curves from both methods are overlaid in Figure~\ref{fig:gr_comparison} and show close agreement, with small differences arising from the truncation of the potential at $r_\mathrm{cut} = 2.5\,\sigma$ in the cell-list method. The measured pressures also agree to within statistical error, though a small systematic shift is observed due to the missing long-range contributions beyond the cutoff.
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=\textwidth]{figures/gr_comparison.png}
+    \caption{Comparison of $g(r)$ computed with the brute-force method (no cutoff) and the cell-list method ($r_\mathrm{cut} = 2.5\,\sigma$) at $N = 108$ for all three phases.}
+    \label{fig:gr_comparison}
+\end{figure}
+
+\subsubsection{Large-$N$ Simulation}
+\label{sec:ext_large_n}
+
+Having implemented the cell-list code, we obtain simulation results for the three phases at $N = 1372$ ($n_\mathrm{cells} = 7$) and $N = 4000$ ($n_\mathrm{cells} = 10$). Below we show $g(r)$ and pressure averages with error bars from 10 independent runs for each state point. In comparison to $N=108$, the large-$N$ pair correlation functions are smoother due to the larger number of pairs from which averages are taken. The finite-size effects of $N=108$, such as truncation of $g(r)$ at $r=L/2$ and irregularity in local peak heights, are suppressed. Pressure values may differ since surface effects become less important in larger boxes.
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=\textwidth]{figures/gr_largeN_comparison.png}
+    \caption{Comparison of $g(r)$ at $N = 108$ and $N = 1372$ (cell-list method) for gas, liquid, and solid phases. The larger system produces smoother curves with reduced finite-size artifacts.}
+    \label{fig:gr_largeN}
+\end{figure}
+
+% ============================================================
+% 5  SUMMARY  [Report structure 10%]
+% ============================================================
+\section{Summary}
+\label{sec:summary}
+
+% TODO: ~1 paragraph summarising:
+%   - Built a working MD simulation of LJ Argon with Velocity-Verlet in reduced units
+%   - Validated energy conservation and compared pressure to literature
+%   - Computed g(r) and pressure for gas, liquid, solid -- results are physical
+%   - Extended to large N via cell-list + Numba: O(N^2) -> O(N), demonstrated N=4000
+%   - Limitations: no tail correction, finite-size effects at N=108, no thermostat
+%     during production (NVE ensemble)
+
+% ============================================================
+% REFERENCES  [Report structure 10%]
+% ============================================================
+\bibliography{references}
+
+\end{document}
